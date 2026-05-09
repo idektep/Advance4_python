@@ -1,0 +1,6 @@
+numpy<2 
+mediapipe==0.10.9
+opencv-python
+pyserial
+paho-mqtt
+coloredlogs

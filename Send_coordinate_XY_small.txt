@@ -1,0 +1,281 @@
+import time, cv2, serial, logging, math
+import numpy as np
+from logging import info, error
+from coloredlogs import install 
+
+# ======================================
+# [0] SETUP & LOGGING
+# ======================================
+install(level="info", format="%(asctime)s - %(message)s")
+logging.basicConfig(level=logging.INFO)
+
+# ======================================
+# [1] CALIBRATION & CONFIGURATION (ส่วนที่น้องๆ ต้องตั้งค่า)
+# ======================================
+
+# 1.1 ค่า Calibration ระยะทางจาก Pixel เป็น mm (ไม่ต้องแก้)
+PIXEL_DISTANCES = [0, 150, 280] 
+FACTORS_X       = [0.491, 0.460, 0.410] 
+FACTOR_Y_CONST  = 0.403                                        
+
+# 1.2 ขอบเขตความปลอดภัย (Safety Limits) กันหุ่นยนต์วิ่งชนขอบ
+LIMIT_X_MIN = -72.0                                                                                                  
+LIMIT_X_MAX = 200.0                                                                                                   
+LIMIT_Y_MIN = 42.0                                                                                                   
+LIMIT_Y_MAX = 177.0                                                                                                  
+
+# =========================================================================
+# 📍 ตัวแปรสำคัญ: ความสัมพันธ์ระหว่าง "หุ่นยนต์" กับ "กล้อง" (ต้องตรงกับฮาร์ดแวร์จริง)
+# =========================================================================
+
+# [A] พิกัดจุดจอดของหุ่นยนต์ตอนเปิดกล้อง 
+CAMERA_PARK_X = 78.0 
+CAMERA_PARK_Y = 60.0 
+
+# [B] ระยะ Offset ชดเชยความห่างระหว่าง "เลนส์กล้อง" กับ "หัวดูด (Gripper)"
+# ให้น้องๆ เอาไม้บรรทัดวัดระยะจริง แล้วมาปรับแก้ตัวเลขตรงนี้!
+x_fix = 0
+y_fix = 0
+X_ROBOT_OFFSET = 0 + x_fix                                                                                              
+Y_ROBOT_OFFSET = 54 - y_fix                                    
+
+# ======================================
+# [2] SERIAL COMMUNICATION FUNCTIONS
+# ======================================
+def init_serial():
+    try:
+        return serial.Serial(port="COM8", baudrate=115200, timeout=1)                  
+    except serial.SerialException as e:
+        error(f"Serial Port Error: {e}")
+        return None
+
+def send_state(serial_port, data):
+    try:
+        serial_port.write(f"{data}\n".encode('utf-8'))
+        info(f"Sent to Robot: {data}")
+    except serial.SerialException as e:
+        error(f"Error Sending data: {e}")
+
+def receive_state(serial_port):
+    success_keywords = ["Success", "ok", "Sucess", "Ready", "pick objects"] 
+    error_keywords = ["Error", "limit"]
+    
+    try:
+        info("Waiting for Robot to finish...")
+        start_wait = time.time()
+        while True:
+            if serial_port.in_waiting > 0:
+                line = serial_port.readline().decode('utf-8', errors='ignore').strip()
+                if line:
+                    info(f"Robot says: {line}")
+                    if any(s in line for s in success_keywords):
+                        info("Robot Finished Action.")
+                        break
+                    if any(s in line for s in error_keywords):
+                        error("Robot reported ERROR! Stopping wait.")
+                        break
+            
+            if time.time() - start_wait > 20: 
+                error("Robot Timeout! (No response for 20s)")
+                break
+            time.sleep(0.05)
+    except Exception as e:
+        error(f"Serial Receive Error: {e}")
+
+# =========================================
+# [3] CALCULATION & VISION LOGIC (สมการคณิตศาสตร์)
+# =========================================
+def object_position_cal(frame, cx, cy):
+    """แปลง Pixel เป็น mm (ระยะห่างจากกึ่งกลางจอ)"""
+    h, w, c_channel = frame.shape
+    cam_center = (int(w / 2), int(h / 2))
+    
+    offset_x_pixel = cx - cam_center[0]
+    offset_y_pixel = cy - cam_center[1]
+    
+    dist_from_center_x = abs(offset_x_pixel)
+    current_factor_x = np.interp(dist_from_center_x, PIXEL_DISTANCES, FACTORS_X)
+    
+    real_x_mm = offset_x_pixel * current_factor_x
+    real_y_mm = offset_y_pixel * FACTOR_Y_CONST 
+
+    cv2.circle(frame, (cx, cy), 5, (0, 255, 0), -1)
+    cv2.line(frame, cam_center, (cx, cy), (255, 255, 255), 1)
+    
+    return real_x_mm, real_y_mm
+
+def object_position_check(data_stream, stamp_choose, target_count=10): 
+    """แปลงระยะห่างจากกล้อง ให้เป็นพิกัดเป้าหมาย แล้วส่งให้ C++"""
+    if len(data_stream) < target_count: return None
+    
+    recent_data = data_stream[-target_count:]
+    xs = [d[0] for d in recent_data]
+    ys = [d[1] for d in recent_data]
+    
+    # เช็คว่าค่านิ่งพอไหม (แกว่งไม่เกิน 3mm)
+    if (max(xs) - min(xs) < 3.0) and (max(ys) - min(ys) < 3.0): 
+        avg_x_cam = sum(xs) / len(xs)
+        avg_y_cam = sum(ys) / len(ys)
+        
+        # 1. คำนวณพิกัดบนกระดาน (Absolute): 
+        # ใช้เครื่องหมาย - (ลบ) เพื่อกลับทิศแกนกล้องให้ตรงกับโลกจริง
+        abs_target_x = CAMERA_PARK_X + avg_x_cam + X_ROBOT_OFFSET
+        abs_target_y = CAMERA_PARK_Y + avg_y_cam + Y_ROBOT_OFFSET
+        
+        # 2. จำกัดขอบเขตกันกระแทกขอบ
+        clamped_abs_x = max(LIMIT_X_MIN, min(abs_target_x, LIMIT_X_MAX))
+        clamped_abs_y = max(LIMIT_Y_MIN, min(abs_target_y, LIMIT_Y_MAX))
+        
+        # 3. แปลงกลับเป็นพิกัดอ้างอิงของ C++ (หักลบจุดจอดออก) เพื่อให้มอเตอร์วิ่งไปถูกที่
+        cmd_send_x = clamped_abs_x - CAMERA_PARK_X
+        cmd_send_y = clamped_abs_y - CAMERA_PARK_Y
+        
+        info(f"Target Calculated: Raw({abs_target_x:.1f}, {abs_target_y:.1f}) -> Send({cmd_send_x:.1f}, {cmd_send_y:.1f})")
+        
+        return f"G{stamp_choose} X{cmd_send_x:.1f} Y{cmd_send_y:.1f}"
+    
+    return None 
+
+def color_detection_choose(c_choose, frame):
+    """สร้าง Mask สีที่ต้องการ"""
+    frame_hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    kernel = np.ones((5,5), np.uint8)
+    mask = None
+    
+    if c_choose == "r":   # Red                                                                                                
+        mask = cv2.inRange(frame_hsv, np.array([0, 100, 100]), np.array([10, 255, 255])) + \
+               cv2.inRange(frame_hsv, np.array([160, 100, 100]), np.array([179, 255, 255]))
+    elif c_choose == "b": # Blue                                                                                               
+       mask = cv2.inRange(frame_hsv, np.array([111, 20, 113]), np.array([153, 255, 255]))
+    elif c_choose == "g": # Green                                                                                              
+       mask = cv2.inRange(frame_hsv, np.array([36, 80, 186]), np.array([94, 255, 255])) # อัปเดตสีเขียวตามโค้ด Calibration ล่าสุดของคุณ
+    elif c_choose == "o": # Orange                                                                                             
+       mask = cv2.inRange(frame_hsv, np.array([0, 115, 243]), np.array([64, 255, 255]))
+    
+    if mask is not None:
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return mask
+
+# ==============================================
+# [4] MAIN CAMERA LOGIC
+# ==============================================
+def scan_and_command(c_choose, ser):
+    info(f"CAMERA OPEN: Waiting for object color '{c_choose}'...")
+    cap = cv2.VideoCapture(1)                                                                                              
+    cap.set(3, 640); cap.set(4, 480)
+    
+    for _ in range(5): cap.read()
+    
+    data_list = []
+    command_sent = False
+    
+    try:
+        while True: 
+            ret, frame = cap.read()
+            if not ret: break
+            
+            mask_c = color_detection_choose(c_choose, frame)
+            
+            if mask_c is not None:
+                contours, _ = cv2.findContours(mask_c, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                valid_cnts = [cnt for cnt in contours if cv2.contourArea(cnt) > 500]
+                
+                if valid_cnts:
+                    c = max(valid_cnts, key=cv2.contourArea)
+                    M = cv2.moments(c)
+                    if M["m00"] != 0:
+                        cx = int(M["m10"] / M["m00"]); cy = int(M["m01"] / M["m00"])
+                        
+                        raw_x, raw_y = object_position_cal(frame, cx, cy)
+                        data_list.append((raw_x, raw_y))
+                        if len(data_list) > 50: data_list.pop(0)
+
+                        cmd_to_send = object_position_check(data_list, stamp_choose=1, target_count=10)
+                        
+                        if cmd_to_send:
+                            x,y,w,h = cv2.boundingRect(c)
+                            cv2.rectangle(frame, (x,y), (x+w, y+h), (0,255,0), 3)
+                            cv2.putText(frame, "DETECTED! CLOSING CAMERA...", (20, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+                            cv2.imshow("SCANNING...", frame)
+                            cv2.waitKey(500) 
+                            
+                            if ser:
+                                ser.reset_input_buffer() 
+                                send_state(ser, cmd_to_send)
+                            else:
+                                info(f"TEST MODE: Sending {cmd_to_send}")
+                            
+                            command_sent = True
+                            break 
+
+            cv2.putText(frame, f"LOOKING FOR: {c_choose} | Press 'q' to CANCEL", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+            cv2.imshow("SCANNING...", frame)
+            
+            if cv2.waitKey(1) == ord('q'):
+                info("Scan Cancelled by user.")
+                break
+                
+    except Exception as e:
+        error(f"Scan Error: {e}")
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        info("Camera Closed.")
+        
+    return command_sent
+
+# ==================================
+# [5] MAIN EXECUTION LOOP
+# ==================================
+def main():
+    ser = init_serial()
+    
+    if ser:
+        info("SERIAL CONNECTED. Setting Home...")
+        time.sleep(2)
+        ser.reset_input_buffer()
+        send_state(ser, "home")   
+        receive_state(ser)        
+        
+        ser.reset_input_buffer()
+        send_state(ser, "ready")  
+        receive_state(ser)
+    else:
+        info("RUNNING IN TEST MODE (No Serial)")
+
+    info("SYSTEM STARTED.")
+    
+    try:
+        while True:
+            print("\n" + "="*50)
+            c_choose = input(" >> Enter color (r/b/g/o) or 'q' to quit: ").strip().lower()      
+            
+            if c_choose == 'q':
+                break
+            
+            if c_choose not in ['r', 'b', 'g', 'o']:                                                                          
+                error("Invalid color!")
+                continue
+            
+            success = scan_and_command(c_choose, ser)
+            
+            if success:
+                if ser:
+                    receive_state(ser) 
+                else:
+                    info("Simulating Robot Working... (3s)")
+                    time.sleep(3)
+                
+                info("TASK COMPLETE. Ready for next object.")
+            else:
+                info("Operation Cancelled.")
+
+    except KeyboardInterrupt:
+        info("User Interrupted.")
+    finally:
+        if ser: ser.close()
+        info("PROGRAM ENDED.")
+
+if __name__ == '__main__':
+    main()
